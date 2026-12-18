@@ -72,6 +72,14 @@ jobs:
           require(channel == old_channel and code>old_code>0)
           with tempfile.TemporaryDirectory() as folder:
               base = fetch(previous,old_name,args['base_sha'],folder+'/base')
+              if args.get('verify_only') is True:
+                  # Exercise download and decoding without publishing any release asset.
+                  target = fetch(tag,name,args['target_sha'],folder+'/target')
+                  require(len(target) == args['size'] and target[:2] == base[:2])
+                  commands = struct.pack('<4sIIIII',b'STK1',len(target),0,2,0xffffffff,len(target)-2)
+                  require(rebuild(base,zlib.compress(commands+target[2:]),len(target))==target)
+                  print('Signed release reconstruction self-test passed')
+                  raise SystemExit(0)
               delta = fetch(tag,name+'.stkdelta',args['patch_sha'],folder+'/patch')
               result = rebuild(base,delta,args['size'])
               require(hashlib.sha256(result).hexdigest() == args['target_sha'])
