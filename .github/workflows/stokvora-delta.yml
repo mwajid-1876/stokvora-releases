@@ -1,0 +1,81 @@
+name: Reconstruct signed Stokvora APK
+on:
+  repository_dispatch:
+    types: [stokvora-delta-v1]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stokvora-delta-${{ github.event.client_payload.tag }}
+  cancel-in-progress: false
+
+jobs:
+  reconstruct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify inputs, rebuild exact signed bytes and attach fallback APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, struct, subprocess, tempfile, zlib
+          from pathlib import Path
+
+          def require(ok):
+              if not ok:
+                  raise ValueError('Invalid release, patch or APK digest')
+
+          def parse(tag):
+              m = re.fullmatch(r'(dev|prod)-v(\d+\.\d+\.\d+)\+(\d+)', tag)
+              require(m)
+              return m[1], int(m[3]), f'stokvora-{m[2]}-{m[1]}.apk'
+
+          def fetch(tag, name, expected, dest):
+              subprocess.run(['gh','release','download',tag,'--pattern',name,'--output',dest],check=True)
+              require(0 < Path(dest).stat().st_size <= 512*1024*1024)
+              data = Path(dest).read_bytes()
+              require(hashlib.sha256(data).hexdigest() == expected)
+              return data
+
+          def rebuild(base, compressed, size):
+              require(0 < size <= 512*1024*1024 and len(compressed)<size)
+              decoder = zlib.decompressobj()
+              patch = decoder.decompress(compressed, size+8000009)
+              require(decoder.eof and not decoder.unused_data and len(patch)<=size+8000008)
+              require(struct.unpack_from('<4sI',patch) == (b'STK1',size))
+              pos, ops = 8, 0
+              out = bytearray()
+              while pos < len(patch):
+                  offset, n = struct.unpack_from('<II',patch,pos)
+                  ops += 1
+                  pos += 8
+                  require(ops<=1000000 and 0<n<=size-len(out))
+                  if offset == 0xffffffff:
+                      require(pos+n<=len(patch))
+                      out.extend(patch[pos:pos+n])
+                      pos += n
+                  else:
+                      require(offset+n<=len(base))
+                      out.extend(base[offset:offset+n])
+              require(len(out)==size)
+              return out
+
+          args=json.loads(os.environ['PAYLOAD'])
+          tag, previous = args['tag'], args['base_tag']
+          channel, code, name = parse(tag)
+          old_channel, old_code, old_name = parse(previous)
+          require(channel == old_channel and code>old_code>0)
+          with tempfile.TemporaryDirectory() as folder:
+              base = fetch(previous,old_name,args['base_sha'],folder+'/base')
+              delta = fetch(tag,name+'.stkdelta',args['patch_sha'],folder+'/patch')
+              result = rebuild(base,delta,args['size'])
+              require(hashlib.sha256(result).hexdigest() == args['target_sha'])
+              apk = Path(folder)/name
+              apk.write_bytes(result)
+              subprocess.run(['gh','release','upload',tag,str(apk)],check=True)
+          PY
